@@ -27,7 +27,7 @@ ORIG_CYCLES=$(grep "for.*cycles" /etc/monit/conf.d/cpu-killer | grep -oP '\d+(?=
 echo "Current CPU threshold: ${ORIG_CYCLES} cycles"
 echo "Temporarily setting to 2 cycles for testing..."
 
-# Set to 2 cycles for testing
+# Set to 2 cycles for faster testing
 sed -i "s/for ${ORIG_CYCLES} cycles/for 2 cycles/" /etc/monit/conf.d/cpu-killer
 monit reload
 sleep 2

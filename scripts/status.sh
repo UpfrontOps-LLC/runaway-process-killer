@@ -28,7 +28,8 @@ echo ""
 echo "=== Configuration ==="
 if [ -f /etc/monit/conf.d/cpu-killer ]; then
     CYCLES=$(grep "for.*cycles" /etc/monit/conf.d/cpu-killer | grep -oP '\d+(?= cycles)')
-    echo "CPU threshold: ${CYCLES} minutes at 95%+"
+    THRESH=$(grep -oP '>\s*\K\d+(?=%)' /etc/monit/conf.d/cpu-killer)
+    echo "CPU threshold: ${CYCLES} minutes at ${THRESH:-80}%+"
 else
     echo "CPU threshold: NOT CONFIGURED"
 fi

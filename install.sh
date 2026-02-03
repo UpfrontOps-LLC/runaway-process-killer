@@ -19,12 +19,12 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Configuration
-CPU_CYCLES="${CPU_CYCLES:-5}"        # 5 minutes default (5 cycles * 60s)
+CPU_CYCLES="${CPU_CYCLES:-3}"        # 3 minutes default (3 cycles * 60s)
 RAM_THRESHOLD="${RAM_THRESHOLD:-5}"  # 5% free memory threshold
 SWAP_THRESHOLD="${SWAP_THRESHOLD:-5}" # 5% free swap threshold
 
 echo "Configuration:"
-echo "  CPU kill threshold: ${CPU_CYCLES} minutes of 95%+ CPU"
+echo "  CPU kill threshold: ${CPU_CYCLES} minutes of 80%+ CPU"
 echo "  RAM kill threshold: <${RAM_THRESHOLD}% free memory"
 echo ""
 
@@ -66,26 +66,12 @@ fi
 echo "[4/8] Creating CPU monitoring rule..."
 cat > /etc/monit/conf.d/cpu-killer << EOF
 check system \$HOST
-  if cpu usage > 95% for ${CPU_CYCLES} cycles then exec "/usr/local/bin/kill-top-cpu.sh"
+  if cpu usage > 80% for ${CPU_CYCLES} cycles then exec "/usr/local/bin/kill-top-cpu.sh"
 EOF
 
 # Create kill script
 echo "[5/8] Installing CPU kill script..."
-cat > /usr/local/bin/kill-top-cpu.sh << 'EOF'
-#!/bin/bash
-# Kill the process tree using the most CPU (excluding critical ones)
-
-# Find the top CPU consumer (excluding protected and transient processes)
-TOP_LINE=$(ps -eo pid,comm,%cpu --sort=-%cpu | grep -v -E '(PID|systemd|sshd|monit|earlyoom|bash|ps|awk|grep|head)' | head -1)
-TARGET_PID=$(echo "$TOP_LINE" | awk '{print $1}')
-COMM=$(echo "$TOP_LINE" | awk '{print $2}')
-
-if [ -n "$TARGET_PID" ] && [ -n "$COMM" ]; then
-    logger "monit cpu-killer: Killing all '$COMM' processes (detected high CPU on PID $TARGET_PID)"
-    # Kill all processes with this command name
-    pkill -9 -x "$COMM"
-fi
-EOF
+cp "$SCRIPT_DIR/scripts/kill-top-cpu.sh" /usr/local/bin/kill-top-cpu.sh
 chmod +x /usr/local/bin/kill-top-cpu.sh
 
 # Create orphan Claude killer script
@@ -173,7 +159,7 @@ systemctl is-active earlyoom && echo "  earlyoom: running" || echo "  earlyoom: 
 systemctl is-active monit && echo "  monit: running" || echo "  monit: FAILED"
 echo ""
 echo "Configuration:"
-echo "  CPU: Kill after ${CPU_CYCLES} minutes of 95%+ usage"
+echo "  CPU: Kill after ${CPU_CYCLES} minutes of 80%+ usage"
 echo "  RAM: Kill when free memory < ${RAM_THRESHOLD}%"
 echo "  Orphan Claude: Check every 15 minutes"
 echo ""
