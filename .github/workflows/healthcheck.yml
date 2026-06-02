@@ -1,0 +1,141 @@
+name: runaway-killer healthcheck
+
+on:
+  schedule:
+    # Every 15 minutes. Hosting CPU limit kicks in at ~90 minutes, so 15-min
+    # cadence gives 5-6 chances to alert before the limit triggers.
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Probe health endpoint
+        id: probe
+        env:
+          HEALTH_URL: ${{ secrets.HEALTH_URL }}
+          STALE_AFTER_SECS: 120
+        run: |
+          set -u
+          if [ -z "${HEALTH_URL:-}" ]; then
+            echo "HEALTH_URL secret missing"
+            exit 78  # skip / neutral
+          fi
+          curl -sS -m 15 -o /tmp/health.json -w '%{http_code}\n' "$HEALTH_URL" > /tmp/code.txt || true
+          CODE=$(cat /tmp/code.txt)
+          echo "http_code=$CODE"
+          cat /tmp/health.json || true
+          echo ""
+
+          if [ "$CODE" != "200" ]; then
+            echo "::error::Health endpoint returned $CODE"
+            echo "status=down" >> "$GITHUB_OUTPUT"
+            echo "reason=HTTP $CODE" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          OK=$(jq -r '.ok' /tmp/health.json 2>/dev/null || echo "false")
+          TS=$(jq -r '.ts' /tmp/health.json 2>/dev/null || echo "")
+          if [ "$OK" != "true" ]; then
+            FAILS=$(jq -r '.checks | to_entries | map(select(.value != "active" and .value != "present")) | map(.key + ":" + .value) | join(",")' /tmp/health.json)
+            echo "::error::Healthcheck failing. ts=$TS fails=$FAILS"
+            echo "status=down" >> "$GITHUB_OUTPUT"
+            echo "reason=$FAILS" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          # Reject stale data (timer stopped writing).
+          if [ -n "$TS" ]; then
+            NOW=$(date -u +%s)
+            HEALTH_EPOCH=$(date -u -d "$TS" +%s 2>/dev/null || echo 0)
+            AGE=$((NOW - HEALTH_EPOCH))
+            if [ "$AGE" -gt "$STALE_AFTER_SECS" ]; then
+              echo "::error::Health JSON stale by ${AGE}s (timer publisher likely dead)"
+              echo "status=stale" >> "$GITHUB_OUTPUT"
+              echo "reason=stale ${AGE}s" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+          fi
+
+          echo "status=ok" >> "$GITHUB_OUTPUT"
+
+      - name: Open or update incident issue on failure
+        if: failure() && steps.probe.outputs.status != 'ok'
+        uses: actions/github-script@v7
+        env:
+          REASON: ${{ steps.probe.outputs.reason }}
+          STATUS: ${{ steps.probe.outputs.status }}
+        with:
+          script: |
+            const title = `runaway-killer DOWN on edge (${process.env.STATUS})`;
+            const body = [
+              `Healthcheck failed.`,
+              ``,
+              `- status: ${process.env.STATUS}`,
+              `- reason: ${process.env.REASON}`,
+              `- workflow run: ${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`,
+              ``,
+              `Remediation:`,
+              `1. SSH to edge: \`ssh edge\``,
+              `2. \`sudo systemctl status monit earlyoom runaway-killer-health.timer\``,
+              `3. \`sudo /usr/local/bin/keepalive-critical.sh\` (auto-restarts)`,
+              `4. \`sudo /usr/local/bin/runaway-killer-healthcheck.sh\``,
+              ``,
+              `Closes when next successful run completes.`,
+            ].join("\n");
+            const { data: open } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: "open",
+              labels: "incident,healthcheck",
+              per_page: 5,
+            });
+            if (open.length === 0) {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+                labels: ["incident", "healthcheck"],
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: open[0].number,
+                body: `Still failing at ${new Date().toISOString()}: ${process.env.REASON}`,
+              });
+            }
+
+      - name: Close incident on recovery
+        if: success()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data: open } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: "open",
+              labels: "incident,healthcheck",
+              per_page: 5,
+            });
+            for (const i of open) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: i.number,
+                body: `Recovered at ${new Date().toISOString()}.`,
+              });
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: i.number,
+                state: "closed",
+              });
+            }

@@ -1,0 +1,19 @@
+name = "runaway-killer-monitor"
+main = "src/worker.js"
+compatibility_date = "2025-12-01"
+
+# Cron trigger: every 10 minutes. Hosting CPU limit kicks in around 90 min,
+# so 10-min cadence gives ~9 chances to detect and alert before the limit fires.
+[triggers]
+crons = ["*/10 * * * *"]
+
+[vars]
+STALE_AFTER_SECS = "120"
+
+# KV namespace used to debounce repeated alerts. Create with:
+#   wrangler kv:namespace create runaway-killer-state
+# then paste the returned id below and uncomment.
+#
+# [[kv_namespaces]]
+# binding = "STATE"
+# id = "<paste-kv-id>"
