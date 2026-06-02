@@ -1,13 +1,24 @@
 #!/bin/bash
-# Kill top CPU consumers — Docker-aware, multi-process, loop-until-clear
-# Triggered by monit when sustained CPU > 80%
+# Kill top CPU consumers. Docker-aware, multi-process, loop-until-clear.
+# Triggered by monit when sustained system-wide CPU exceeds threshold.
+
+set -u
+
+CONFIG=/etc/default/runaway-killer
+[ -r "$CONFIG" ] && . "$CONFIG"
+
+: "${SYS_CPU_THRESHOLD:=80}"
+: "${SYS_CPU_KILL_ROUNDS:=3}"
+: "${SYS_CPU_KILL_COUNT:=3}"
+: "${SYS_CPU_COOLDOWN:=10}"
+: "${PROTECTED_COMMS:=systemd|sshd|monit|earlyoom|dockerd|containerd|tailscaled|datadog-agent|caddy|nginx|bash|ps|awk|grep|head}"
 
 LOG_TAG="monit cpu-killer"
-PROTECTED="(PID|systemd|sshd|monit|earlyoom|dockerd|containerd|tailscaled|datadog-agent|bash|ps|awk|grep|head|kill-top-cpu)"
-MAX_ROUNDS=3
-KILL_COUNT=3
-COOLDOWN=10
-CPU_THRESHOLD=80
+PROTECTED="(PID|${PROTECTED_COMMS}|kill-top-cpu|kill-runaway-pr|kill-orphan-clau|keepalive-critic)"
+MAX_ROUNDS=$SYS_CPU_KILL_ROUNDS
+KILL_COUNT=$SYS_CPU_KILL_COUNT
+COOLDOWN=$SYS_CPU_COOLDOWN
+CPU_THRESHOLD=$SYS_CPU_THRESHOLD
 
 logger "$LOG_TAG: Triggered — starting sustained overload mitigation"
 
@@ -70,8 +81,13 @@ for round in $(seq 1 $MAX_ROUNDS); do
             docker restart --time 10 "$CONTAINER_ID" 2>/dev/null
             RESTARTED_CONTAINERS="$RESTARTED_CONTAINERS $SHORT_ID"
         else
-            logger "$LOG_TAG: Killing process '$COMM' PID=$PID at ${CPU_PCT}% CPU (host process)"
-            kill -9 "$PID" 2>/dev/null
+            logger "$LOG_TAG: Killing process '$COMM' PID=$PID at ${CPU_PCT}% CPU (host process, SIGTERM)"
+            kill -TERM "$PID" 2>/dev/null
+            sleep 2
+            if kill -0 "$PID" 2>/dev/null; then
+                logger "$LOG_TAG: SIGTERM ignored, sending SIGKILL to PID=$PID ($COMM)"
+                kill -KILL "$PID" 2>/dev/null
+            fi
         fi
     done <<< "$TOP_LINES"
 
