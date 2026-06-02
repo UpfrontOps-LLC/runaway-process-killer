@@ -1,0 +1,8 @@
+[Unit]
+Description=Publish runaway-killer health JSON for external monitors
+After=network-online.target monit.service earlyoom.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -c '/usr/local/bin/runaway-killer-healthcheck.sh > /var/www/runaway-killer-health/healthz.json.tmp; chmod 644 /var/www/runaway-killer-health/healthz.json.tmp; mv /var/www/runaway-killer-health/healthz.json.tmp /var/www/runaway-killer-health/healthz.json'
+SuccessExitStatus=1

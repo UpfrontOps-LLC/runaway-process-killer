@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh runaway-killer health JSON every 30s
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=30s
+AccuracySec=5s
+Unit=runaway-killer-health.service
+
+[Install]
+WantedBy=timers.target

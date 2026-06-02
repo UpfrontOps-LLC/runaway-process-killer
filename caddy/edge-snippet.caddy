@@ -1,0 +1,13 @@
+# Paste inside your edge.<domain> { } block. Generate a fresh token:
+#   TOKEN=$(openssl rand -hex 16); echo $TOKEN | sudo tee /etc/runaway-killer-health.token
+# Then replace REPLACE_ME_TOKEN below.
+
+# Runaway-killer health endpoint, gated by a secret path token.
+@health_secret path /runaway-killer-health/REPLACE_ME_TOKEN/healthz
+handle @health_secret {
+    root * /var/www/runaway-killer-health
+    rewrite * /healthz.json
+    header Content-Type "application/json"
+    header Cache-Control "no-store"
+    file_server
+}
