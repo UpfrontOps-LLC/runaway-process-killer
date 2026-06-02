@@ -10,7 +10,7 @@ high usage for an extended period, exhaust memory, or get orphaned.
 |-------|------|---------|--------|
 | RAM exhaustion | earlyoom | free memory drops below threshold | kill highest memory consumer |
 | System-wide CPU saturation | monit + kill-top-cpu | system CPU above threshold for N cycles | restart top container or SIGTERM/SIGKILL top host process |
-| Single-process CPU runaway | monit + kill-runaway-proc | one process at >= 80% lifetime-avg CPU for >= 30 min | SIGTERM then SIGKILL |
+| Single-process CPU runaway | monit + kill-runaway-proc | one process at >= 80% lifetime-avg CPU for >= 60 min | SIGTERM then SIGKILL |
 | Orphan claude | monit + kill-orphan-claude | claude process with no TTY or PPID=1 | kill process tree |
 | Service drop | keepalive cron (every 2m) | monit or earlyoom not active | systemctl reset-failed + start |
 | External outage | health timer + GH Actions + Cloudflare Worker | health endpoint stale, unhealthy, or unreachable | Discord ping and/or GH issue |
@@ -69,7 +69,7 @@ uses `${VAR:-default}` so command-line env overrides win for testing.
 | `SYS_CPU_KILL_COUNT` | 3 | how many top processes per round |
 | `SYS_CPU_COOLDOWN` | 10 | seconds between rounds |
 | `RUNAWAY_CPU_PCT` | 80 | per-process lifetime-avg CPU% trigger |
-| `RUNAWAY_ETIME_SECS` | 1800 | per-process minimum elapsed time before kill |
+| `RUNAWAY_ETIME_SECS` | 3600 | per-process minimum elapsed time before kill |
 | `PROTECTED_COMMS` | (see file) | pipe-separated comm names that are never killed |
 
 To re-apply after editing:

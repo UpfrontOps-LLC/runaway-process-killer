@@ -14,7 +14,7 @@ CONFIG=/etc/default/runaway-killer
 [ -r "$CONFIG" ] && . "$CONFIG"
 
 : "${RUNAWAY_CPU_PCT:=80}"
-: "${RUNAWAY_ETIME_SECS:=1800}"
+: "${RUNAWAY_ETIME_SECS:=3600}"
 : "${PROTECTED_COMMS:=systemd|sshd|monit|earlyoom|dockerd|containerd|tailscaled|caddy|nginx|bash|ps|awk|grep|head}"
 
 LOG_TAG="runaway-proc-killer"
