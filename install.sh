@@ -2,55 +2,70 @@
 set -e
 
 # Runaway Process Killer - Installation Script
-# Protects against CPU and RAM runaway processes
+# Protects against CPU and RAM runaway processes on Ubuntu servers.
+#
+# Layers installed:
+#   - earlyoom            kills highest-mem process when free RAM < N%
+#   - monit cpu-killer    kills/restarts top CPU consumer when system CPU > N% sustained
+#   - monit runaway-proc  kills any single process whose lifetime CPU% and runtime exceed thresholds
+#   - monit orphan-claude kills claude processes with no TTY or PPID=1
+#   - keepalive cron      restarts monit/earlyoom every 2m if they are not active
+#   - health timer        writes /var/www/runaway-killer-health/healthz.json every 30s
+#                         for external monitors (GitHub Actions, Cloudflare Worker)
 
 echo "============================================"
 echo "Runaway Process Killer - Installation"
 echo "============================================"
 echo ""
 
-# Check root
 if [ "$EUID" -ne 0 ]; then
-    echo "Error: Please run as root (sudo ./install.sh)"
+    echo "Error: please run as root (sudo ./install.sh)"
     exit 1
 fi
 
-# Detect script directory
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Configuration
-CPU_CYCLES="${CPU_CYCLES:-3}"        # 3 minutes default (3 cycles * 60s)
-RAM_THRESHOLD="${RAM_THRESHOLD:-5}"  # 5% free memory threshold
-SWAP_THRESHOLD="${SWAP_THRESHOLD:-5}" # 5% free swap threshold
+# Defaults can be overridden via env. Values land in /etc/default/runaway-killer.
+CPU_CYCLES="${CPU_CYCLES:-3}"
+SYS_CPU_THRESHOLD="${SYS_CPU_THRESHOLD:-80}"
+RUNAWAY_CPU_PCT="${RUNAWAY_CPU_PCT:-80}"
+RUNAWAY_ETIME_SECS="${RUNAWAY_ETIME_SECS:-1800}"
+RAM_THRESHOLD="${RAM_THRESHOLD:-5}"
+SWAP_THRESHOLD="${SWAP_THRESHOLD:-5}"
 
 echo "Configuration:"
-echo "  CPU kill threshold: ${CPU_CYCLES} minutes of 80%+ CPU"
-echo "  RAM kill threshold: <${RAM_THRESHOLD}% free memory"
+echo "  System CPU: kill after ${CPU_CYCLES} cycles of ${SYS_CPU_THRESHOLD}%+"
+echo "  Per-process: kill if pcpu >= ${RUNAWAY_CPU_PCT}% AND etime >= ${RUNAWAY_ETIME_SECS}s"
+echo "  RAM: kill when free < ${RAM_THRESHOLD}%"
+echo "  Swap: kill when free < ${SWAP_THRESHOLD}%"
 echo ""
 
-# Install packages (noninteractive to prevent hanging on prompts)
-echo "[1/8] Installing packages..."
+# Packages
+echo "[1/10] Installing packages..."
 export DEBIAN_FRONTEND=noninteractive
-dpkg --configure -a 2>/dev/null || true  # Fix any interrupted dpkg state
+dpkg --configure -a 2>/dev/null || true
 apt-get update -qq
 apt-get install -y -qq earlyoom monit
 
-# Configure earlyoom
-echo "[2/8] Configuring earlyoom (RAM protection)..."
+# Shared env file
+echo "[2/10] Installing /etc/default/runaway-killer..."
+cp "$SCRIPT_DIR/config/runaway-killer.env" /etc/default/runaway-killer
+chmod 644 /etc/default/runaway-killer
+
+# earlyoom
+echo "[3/10] Configuring earlyoom..."
 cat > /etc/default/earlyoom << EOF
-# earlyoom configuration - managed by runaway-process-killer
+# earlyoom configuration, managed by runaway-process-killer
 EARLYOOM_ARGS="-m ${RAM_THRESHOLD} -s ${SWAP_THRESHOLD} --avoid '(^|/)(init|systemd|sshd)\$' -r 60"
 EOF
 
-# Configure monit daemon interval
-echo "[3/8] Configuring monit daemon..."
+# monit daemon interval + HTTP interface
+echo "[4/10] Configuring monit daemon..."
 if grep -q "^set daemon" /etc/monit/monitrc; then
     sed -i 's/^set daemon.*/set daemon 60/' /etc/monit/monitrc
 else
     sed -i '1i set daemon 60' /etc/monit/monitrc
 fi
-
-# Enable monit HTTP interface (required for monit status)
 if ! grep -q "^set httpd port 2812" /etc/monit/monitrc; then
     cat >> /etc/monit/monitrc << 'EOF'
 
@@ -62,109 +77,59 @@ set httpd port 2812 and
 EOF
 fi
 
-# Create CPU killer config
-echo "[4/8] Creating CPU monitoring rule..."
+# Kill scripts
+echo "[5/10] Installing kill scripts..."
+cp "$SCRIPT_DIR/scripts/kill-top-cpu.sh"       /usr/local/bin/kill-top-cpu.sh
+cp "$SCRIPT_DIR/scripts/kill-runaway-proc.sh"  /usr/local/bin/kill-runaway-proc.sh
+cp "$SCRIPT_DIR/scripts/kill-orphan-claude.sh" /usr/local/bin/kill-orphan-claude.sh
+cp "$SCRIPT_DIR/scripts/keepalive-critical.sh" /usr/local/bin/keepalive-critical.sh
+cp "$SCRIPT_DIR/scripts/runaway-killer-healthcheck.sh" /usr/local/bin/runaway-killer-healthcheck.sh
+chmod +x /usr/local/bin/kill-top-cpu.sh \
+         /usr/local/bin/kill-runaway-proc.sh \
+         /usr/local/bin/kill-orphan-claude.sh \
+         /usr/local/bin/keepalive-critical.sh \
+         /usr/local/bin/runaway-killer-healthcheck.sh
+
+# monit rules
+echo "[6/10] Installing monit rules..."
 cat > /etc/monit/conf.d/cpu-killer << EOF
 check system \$HOST
-  if cpu usage > 80% for ${CPU_CYCLES} cycles then exec "/usr/local/bin/kill-top-cpu.sh"
+  if cpu usage > ${SYS_CPU_THRESHOLD}% for ${CPU_CYCLES} cycles then exec "/usr/local/bin/kill-top-cpu.sh"
 EOF
+cp "$SCRIPT_DIR/config/runaway-proc-killer.conf"  /etc/monit/conf.d/runaway-proc-killer
+cp "$SCRIPT_DIR/config/orphan-claude-killer.conf" /etc/monit/conf.d/orphan-claude-killer
 
-# Create kill script
-echo "[5/8] Installing CPU kill script..."
-cp "$SCRIPT_DIR/scripts/kill-top-cpu.sh" /usr/local/bin/kill-top-cpu.sh
-chmod +x /usr/local/bin/kill-top-cpu.sh
+# keepalive cron
+echo "[7/10] Installing keepalive cron..."
+( crontab -l 2>/dev/null | grep -v "keepalive-critical.sh" ; \
+  echo "*/2 * * * * /usr/local/bin/keepalive-critical.sh" ) | crontab -
 
-# Create orphan Claude killer script
-echo "[6/8] Installing orphan Claude killer script..."
-cat > /usr/local/bin/kill-orphan-claude.sh << 'EOF'
-#!/bin/bash
-# Kill orphaned Claude processes (no TTY or parent is init)
-# An orphaned Claude process is one where:
-#   - TTY is "?" (no terminal attached), OR
-#   - Parent PID is 1 (adopted by init)
+# Health timer
+echo "[8/10] Installing health timer + endpoint dir..."
+mkdir -p /var/www/runaway-killer-health
+cp "$SCRIPT_DIR/config/runaway-killer-health.service" /etc/systemd/system/
+cp "$SCRIPT_DIR/config/runaway-killer-health.timer"   /etc/systemd/system/
+systemctl daemon-reload
 
-LOG_TAG="orphan-claude-killer"
-
-# Find all claude processes
-CLAUDE_PIDS=$(pgrep -x claude 2>/dev/null)
-
-if [ -z "$CLAUDE_PIDS" ]; then
-    exit 0
-fi
-
-for PID in $CLAUDE_PIDS; do
-    # Get TTY and PPID for this process
-    PROC_INFO=$(ps -o tty=,ppid= -p "$PID" 2>/dev/null)
-
-    if [ -z "$PROC_INFO" ]; then
-        # Process already gone
-        continue
-    fi
-
-    PROC_TTY=$(echo "$PROC_INFO" | awk '{print $1}')
-    PARENT_PID=$(echo "$PROC_INFO" | awk '{print $2}')
-
-    ORPHANED=false
-    REASON=""
-
-    # Check if TTY is "?" (no terminal)
-    if [ "$PROC_TTY" = "?" ]; then
-        ORPHANED=true
-        REASON="no TTY attached"
-    fi
-
-    # Check if parent PID is 1 (adopted by init)
-    if [ "$PARENT_PID" = "1" ]; then
-        ORPHANED=true
-        REASON="parent is init (PPID=1)"
-    fi
-
-    if [ "$ORPHANED" = true ]; then
-        # Get process start time for logging
-        START_TIME=$(ps -o lstart= -p "$PID" 2>/dev/null)
-        CPU=$(ps -o %cpu= -p "$PID" 2>/dev/null)
-        MEM=$(ps -o %mem= -p "$PID" 2>/dev/null)
-
-        logger "$LOG_TAG: Killing orphaned claude process PID=$PID ($REASON) started='$START_TIME' cpu=$CPU% mem=$MEM%"
-
-        # Kill the process tree (claude may have child processes)
-        pkill -9 -P "$PID" 2>/dev/null
-        kill -9 "$PID" 2>/dev/null
-    fi
-done
-EOF
-chmod +x /usr/local/bin/kill-orphan-claude.sh
-
-# Create orphan Claude killer config
-echo "[7/8] Creating orphan Claude monitoring rule..."
-cat > /etc/monit/conf.d/orphan-claude-killer << 'EOF'
-check program orphan-claude-killer with path "/usr/local/bin/kill-orphan-claude.sh"
-  every 15 cycles
-  if status != 0 then alert
-EOF
-
-# Enable and start services
-echo "[8/8] Enabling and starting services..."
-systemctl enable earlyoom monit
+# Enable + start services
+echo "[9/10] Enabling and starting services..."
+systemctl enable earlyoom monit runaway-killer-health.timer
 systemctl restart earlyoom monit
+systemctl restart runaway-killer-health.timer
 
 # Verify
+echo "[10/10] Verifying..."
+sleep 2
 echo ""
 echo "============================================"
-echo "Installation Complete!"
+echo "Installation Complete"
 echo "============================================"
 echo ""
-echo "Status:"
-systemctl is-active earlyoom && echo "  earlyoom: running" || echo "  earlyoom: FAILED"
-systemctl is-active monit && echo "  monit: running" || echo "  monit: FAILED"
+/usr/local/bin/runaway-killer-healthcheck.sh | python3 -m json.tool 2>/dev/null || /usr/local/bin/runaway-killer-healthcheck.sh
 echo ""
-echo "Configuration:"
-echo "  CPU: Kill after ${CPU_CYCLES} minutes of 80%+ usage"
-echo "  RAM: Kill when free memory < ${RAM_THRESHOLD}%"
-echo "  Orphan Claude: Check every 15 minutes"
+echo "External monitoring (set up separately):"
+echo "  GitHub Actions:    .github/workflows/healthcheck.yml (needs HEALTH_URL secret)"
+echo "  Cloudflare Worker: cloudflare-worker/ (see its README)"
 echo ""
-echo "Commands:"
-echo "  sudo monit status        # Check monit status"
-echo "  journalctl -u earlyoom   # View earlyoom logs"
-echo "  tail -f /var/log/monit.log  # View monit logs"
-echo ""
+echo "Status: sudo /usr/local/bin/runaway-killer-healthcheck.sh"
+echo "Logs:   journalctl --since '1 hour ago' | grep -E 'cpu-killer|earlyoom|orphan-claude|runaway-proc'"
